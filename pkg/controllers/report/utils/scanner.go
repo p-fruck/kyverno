@@ -12,9 +12,7 @@ import (
 	"github.com/kyverno/kyverno/pkg/cel/libs"
 	"github.com/kyverno/kyverno/pkg/cel/matching"
 	ivpolengine "github.com/kyverno/kyverno/pkg/cel/policies/ivpol/engine"
-	mpolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/mpol/compiler"
 	mpolengine "github.com/kyverno/kyverno/pkg/cel/policies/mpol/engine"
-	vpolcompiler "github.com/kyverno/kyverno/pkg/cel/policies/vpol/compiler"
 	vpolengine "github.com/kyverno/kyverno/pkg/cel/policies/vpol/engine"
 	"github.com/kyverno/kyverno/pkg/cel/requestbudget"
 	"github.com/kyverno/kyverno/pkg/clients/dclient"
@@ -50,6 +48,7 @@ type scanner struct {
 	gctxStore     gctxstore.Store
 	mapper        meta.RESTMapper
 	typeConverter patch.TypeConverterManager
+	providerCache ProviderCache
 }
 
 type ScanResult struct {
@@ -82,6 +81,35 @@ func NewScanner(
 	secretLister corev1listers.SecretLister,
 	typeConverter patch.TypeConverterManager,
 ) Scanner {
+	return NewScannerWithCache(
+		logger,
+		engine,
+		config,
+		jp,
+		client,
+		gctxStore,
+		mapper,
+		secretLister,
+		typeConverter,
+		NewProviderCache(),
+	)
+}
+
+func NewScannerWithCache(
+	logger logr.Logger,
+	engine engineapi.Engine,
+	config config.Configuration,
+	jp jmespath.Interface,
+	client dclient.Interface,
+	gctxStore gctxstore.Store,
+	mapper meta.RESTMapper,
+	secretLister corev1listers.SecretLister,
+	typeConverter patch.TypeConverterManager,
+	cache ProviderCache,
+) Scanner {
+	if cache == nil {
+		cache = NewProviderCache()
+	}
 	return &scanner{
 		logger:        logger,
 		engine:        engine,
@@ -92,6 +120,7 @@ func NewScanner(
 		mapper:        mapper,
 		secretLister:  secretLister,
 		typeConverter: typeConverter,
+		providerCache: cache,
 	}
 }
 
@@ -185,8 +214,7 @@ func (s *scanner) ScanResource(
 
 	for i, policy := range vpols {
 		if pol := policy.AsValidatingPolicyLike(); pol != nil {
-			compiler := vpolcompiler.NewCompiler()
-			provider, err := vpolengine.NewProvider(compiler, []policiesv1beta1.ValidatingPolicyLike{pol}, exceptions)
+			provider, err := s.providerCache.GetValidatingPolicyProvider(pol, exceptions)
 			if err != nil {
 				logger.Error(err, "failed to create policy provider")
 				results[&vpols[i]] = ScanResult{nil, err}
@@ -230,8 +258,7 @@ func (s *scanner) ScanResource(
 
 	for i, policy := range mpols {
 		if pol := policy.AsMutatingPolicyLike(); pol != nil {
-			compiler := mpolcompiler.NewCompiler()
-			provider, err := mpolengine.NewProvider(compiler, []policiesv1beta1.MutatingPolicyLike{pol}, exceptions, libs.GetLibsCtx())
+			provider, err := s.providerCache.GetMutatingPolicyProvider(pol, exceptions, libs.GetLibsCtx())
 			if err != nil {
 				logger.Error(err, "failed to create policy provider")
 				results[&mpols[i]] = ScanResult{nil, err}
@@ -286,7 +313,7 @@ func (s *scanner) ScanResource(
 
 	for i, policy := range ivpols {
 		if pol := policy.AsImageValidatingPolicyLike(); pol != nil {
-			provider, err := ivpolengine.NewProvider([]policiesv1beta1.ImageValidatingPolicyLike{pol}, exceptions)
+			provider, err := s.providerCache.GetImageValidatingPolicyProvider(pol, exceptions)
 			if err != nil {
 				logger.Error(err, "failed to create image verification policy provider")
 				results[&ivpols[i]] = ScanResult{nil, err}
